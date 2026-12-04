@@ -5,3 +5,5 @@
 .nano-slider{display:block;font-size:12px}.nano-slider output{float:right}.nano-slider input{display:block;width:100%;margin-top:10px}
 .nano-readings{display:grid;grid-template-columns:repeat(5,1fr);gap:4px;margin-top:14px}.nano-readings span{background:#27343e;padding:7px 3px;text-align:center;border-radius:5px;font-size:11px}.nano-readings b{display:block;margin-top:4px}
 .nano-help{font-size:11px;line-height:1.6;opacity:.75;margin-top:10px}
+
+.nano-actions button[aria-pressed="true"]{border-color:#70b6ed;background:#24465d;color:#fff}

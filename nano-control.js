@@ -1,22 +1,23 @@
 /** Original, independent Nano/Web Serial add-on for Skipper Chen's simulator. */
-export function setupNano({getMode, getPose, setJoint, setTarget, setHeight, toggleMode, toggleHold}) {
+export function setupNano({getPose, setTarget, setHeight, setControlMode, pickObject, releaseObject, stopMotion}) {
   const root = document.createElement('section');
   root.className = 'nano-addon';
   root.innerHTML = `<div class="nano-heading"><strong>ARDUINO NANO · USB CONTROL</strong><span id="nanoStatus" role="status">Disconnected</span></div>
   <div class="nano-actions"><button type="button" id="nanoConnect" class="secondary">Connect Nano</button><button type="button" id="nanoDisconnect" class="secondary" disabled>Disconnect</button></div>
+  <div class="nano-actions" role="group" aria-label="Nano movement mode"><button type="button" id="nanoXY" class="secondary" aria-pressed="true">XY movement</button><button type="button" id="nanoZ" class="secondary" aria-pressed="false">Z movement</button></div>
   <label class="nano-slider">Joystick sensitivity <output id="nanoSensitivityValue">35%</output><input id="nanoSensitivity" type="range" min="5" max="100" value="35" step="5"></label>
   <div class="nano-readings"><span>X <b id="nanoX">—</b></span><span>Y <b id="nanoY">—</b></span><span>SW <b id="nanoSW">—</b></span><span>B1 <b id="nanoB1">—</b></span><span>B2 <b id="nanoB2">—</b></span></div>
   <p id="nanoDiagnostic" class="nano-help" aria-live="polite">Serial diagnostics: waiting to connect</p>
-  <p class="nano-help">Joystick: joint angles / Cartesian XY · Hold joystick SW + move Y: tool Z · B1: change mode · B2: hold/resume. Chrome or Edge on HTTPS/localhost.</p>`;
+  <p class="nano-help">Joystick: XY movement · Press SW once to toggle XY/Z · In Z mode, forward raises and backward lowers · B1: pick / close · B2: release / open. Keep joystick centred during connection. Chrome or Edge on HTTPS/localhost.</p>`;
   const aside = document.querySelector('aside.controls');
   if (!aside) throw new Error('Original controls sidebar not found');
   aside.append(root);
   const el = id => root.querySelector('#' + id);
   let port = null, reader = null, closing = false, connected = false;
-  let held = false, prevB1 = false, prevB2 = false;
-  let lastPacket = 0, lastTick = 0, lastB1 = 0, lastB2 = 0;
+  let movementMode = "XY", prevB1 = false, prevB2 = false, prevSW = false, armed = false, moving = false;
+  let lastPacket = 0, lastTick = 0, lastB1 = -Infinity, lastB2 = -Infinity, lastToggle = -Infinity;
   let neutralX = 512, neutralY = 512, samples = 0;
-  let lastX = 512, lastY = 512, lastSW = false;
+  let lastX = 512, lastY = 512;
   let accumulatedX = 0, accumulatedY = 0, accumulatedZ = 0;
   let buffered = '';
   let rxBytes = 0, validPackets = 0, invalidLines = 0, lastError = '';
@@ -27,6 +28,22 @@ export function setupNano({getMode, getPose, setJoint, setTarget, setHeight, tog
   const deadzone = n => Math.abs(n) < 0.15 ? 0 : Math.sign(n) * (Math.abs(n) - 0.15) / 0.85;
   const axis = (raw, center) => deadzone(clamp((raw - center) / 511, -1, 1));
   el('nanoSensitivity').addEventListener('input', () => { el('nanoSensitivityValue').textContent = el('nanoSensitivity').value + '%'; });
+  function changeMode(next) {
+    movementMode = next;
+    accumulatedX = accumulatedY = accumulatedZ = 0;
+    if (moving) stopMotion();
+    moving = false;
+    el('nanoXY').setAttribute('aria-pressed', String(next === 'XY'));
+    el('nanoZ').setAttribute('aria-pressed', String(next === 'Z'));
+    setControlMode(next);
+  }
+  el('nanoXY').onclick = () => changeMode('XY');
+  el('nanoZ').onclick = () => changeMode('Z');
+  function haltManual() {
+    if (moving) stopMotion();
+    moving = false;
+    accumulatedX = accumulatedY = accumulatedZ = 0;
+  }
   function packet(data) {
     if (!data || !Number.isFinite(data.x) || !Number.isFinite(data.y)) return;
     const x = clamp(Math.round(data.x), 0, 1023), y = clamp(Math.round(data.y), 0, 1023);
@@ -38,13 +55,18 @@ export function setupNano({getMode, getPose, setJoint, setTarget, setHeight, tog
     if (el('nanoStatus').textContent === 'No serial data' || el('nanoStatus').textContent.startsWith('Invalid serial')) status(samples < 20 ? 'Connected · calibrating neutral' : 'Connected');
     if (validPackets % 10 === 1) updateDiagnostics();
     if (samples < 20 && !b1 && !b2 && !sw) { neutralX = (neutralX * samples + x) / (samples + 1); neutralY = (neutralY * samples + y) / (samples + 1); samples++; }
-    lastX = x; lastY = y; lastSW = sw;
+    lastX = x; lastY = y;
     el('nanoX').textContent = x; el('nanoY').textContent = y;
     el('nanoB1').textContent = Number(b1); el('nanoB2').textContent = Number(b2); el('nanoSW').textContent = Number(sw);
     const now = performance.now();
-    if (b1 && !prevB1 && now - lastB1 > 220) { lastB1 = now; toggleMode(); }
-    if (b2 && !prevB2 && now - lastB2 > 220) { lastB2 = now; held = !held; toggleHold(held); status(held ? 'Position held' : 'Connected'); }
-    prevB1 = b1; prevB2 = b2;
+    // Require a released packet after calibration or a serial interruption.
+    if (samples >= 20 && !armed && !b1 && !b2 && !sw) armed = true;
+    if (armed) {
+      if (sw && !prevSW && now - lastToggle > 220) { lastToggle = now; changeMode(movementMode === 'XY' ? 'Z' : 'XY'); }
+      if (b1 && !b2 && !prevB1 && now - lastB1 > 220) { lastB1 = now; haltManual(); pickObject(); }
+      if (b2 && !b1 && !prevB2 && now - lastB2 > 220) { lastB2 = now; haltManual(); releaseObject(); }
+    }
+    prevB1 = b1; prevB2 = b2; prevSW = sw;
   }
   async function readLoop() {
     const decoder = new TextDecoder();
@@ -77,15 +99,15 @@ export function setupNano({getMode, getPose, setJoint, setTarget, setHeight, tog
         if (!port.readable) break;
       }
     } catch (err) { if (!closing) { lastError = 'Serial read error: ' + err.message; updateDiagnostics(); status(lastError, true); } }
-    finally { connected = false; el('nanoConnect').disabled = false; el('nanoDisconnect').disabled = true; if (!closing && !lastError) status('Disconnected'); }
+    finally { haltManual(); armed = false; connected = false; el('nanoConnect').disabled = false; el('nanoDisconnect').disabled = true; if (!closing && !lastError) status('Disconnected'); }
   }
   async function disconnect() {
-    closing = true; connected = false;
+    closing = true; connected = false; haltManual(); armed = false;
     try { if (reader) await reader.cancel(); } catch (_) {}
     // Wait for reader.releaseLock() before closing the port.
     for (let i = 0; reader && i < 50; i++) await new Promise(r => setTimeout(r, 10));
     try { if (port) await port.close(); } catch (_) {}
-    port = null; closing = false; buffered = ''; held = false; prevB1 = prevB2 = false;
+    port = null; closing = false; buffered = ''; prevB1 = prevB2 = prevSW = false;
     el('nanoConnect').disabled = false; el('nanoDisconnect').disabled = true; status('Disconnected');
   }
   el('nanoConnect').onclick = async () => {
@@ -93,7 +115,7 @@ export function setupNano({getMode, getPose, setJoint, setTarget, setHeight, tog
     try {
       port = await navigator.serial.requestPort();
       await port.open({baudRate:9600});
-      closing = false; connected = true; samples = 0; neutralX = neutralY = 512;
+      closing = false; connected = true; samples = 0; neutralX = neutralY = 512; armed = false; prevB1 = prevB2 = prevSW = false; lastB1 = lastB2 = lastToggle = -Infinity; changeMode("XY");
       rxBytes = validPackets = invalidLines = 0; lastError = ''; buffered = ''; updateDiagnostics();
       lastPacket = performance.now(); lastTick = lastPacket;
       el('nanoConnect').disabled = true; el('nanoDisconnect').disabled = false;
@@ -105,16 +127,20 @@ export function setupNano({getMode, getPose, setJoint, setTarget, setHeight, tog
   navigator.serial?.addEventListener('disconnect', () => { if (port) void disconnect(); });
   function tick(now) {
     requestAnimationFrame(tick);
-    if (!connected || held) { lastTick = now; return; }
-    if (now - lastPacket > 1500) {
+    if (!connected) { lastTick = now; return; }
+    if (now - lastPacket > 500) {
+      haltManual(); armed = false;
       if (el('nanoStatus').textContent !== 'No serial data') { status('No serial data', true); updateDiagnostics(); }
       lastTick = now; return;
     }
     if (samples >= 20 && el('nanoStatus').textContent === 'Connected · calibrating neutral') status('Connected');
+    if (!armed || samples < 20) { lastTick = now; return; }
     const dt = clamp((now - (lastTick || now)) / 1000, 0, .05); lastTick = now;
     const speed = Number(el('nanoSensitivity').value) / 100;
     const dx = axis(lastX, neutralX), dy = -axis(lastY, neutralY);
-    if (lastSW) {
+    if (movementMode === 'Z') {
+      if (!dy) { haltManual(); return; }
+      moving = true;
       accumulatedZ += dy * 65 * speed * dt;
       if (Math.abs(accumulatedZ) >= .4) {
         const pose = getPose();
@@ -123,22 +149,15 @@ export function setupNano({getMode, getPose, setJoint, setTarget, setHeight, tog
       }
       return;
     }
-    if (getMode() === 'joint') {
-      accumulatedX += dx * 120 * speed * dt;
-      accumulatedY += dy * 120 * speed * dt;
-      if (Math.abs(accumulatedX) + Math.abs(accumulatedY) >= .25) {
-        const pose = getPose();
-        setJoint(clamp(pose.shoulder + accumulatedX, -180, 180), clamp(pose.elbow + accumulatedY, -180, 180));
-        accumulatedX = accumulatedY = 0;
-      }
-    } else {
-      accumulatedX += dx * 160 * speed * dt;
-      accumulatedY += dy * 160 * speed * dt;
-      if (Math.abs(accumulatedX) + Math.abs(accumulatedY) >= .45) {
-        const pose = getPose();
-        setTarget(pose.x + accumulatedX, pose.y + accumulatedY);
-        accumulatedX = accumulatedY = 0;
-      }
+    if (!dx && !dy) { haltManual(); return; }
+    moving = true;
+    const magnitude = Math.max(1, Math.hypot(dx,dy));
+    accumulatedX += dx / magnitude * 160 * speed * dt;
+    accumulatedY += dy / magnitude * 160 * speed * dt;
+    if (Math.hypot(accumulatedX, accumulatedY) >= .45) {
+      const pose = getPose();
+      setTarget(pose.x + accumulatedX, pose.y + accumulatedY);
+      accumulatedX = accumulatedY = 0;
     }
   }
   requestAnimationFrame(tick);

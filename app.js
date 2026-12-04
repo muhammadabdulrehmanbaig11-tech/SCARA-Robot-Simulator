@@ -117,47 +117,45 @@ $('clear').onclick=()=>{points=[];status('Trail cleared');};$('trail').onchange=
 $('reset').onclick=()=>{stopDemo();state={...initial};goal={shoulder:45,elbow:-70};goalHeight=100;sign=-1;target=null;points=[];objects=initialObjects();heldId=null;closed=false;for(const id of ['l1','l2'])$(id).value=initial[id];$('objectSelect').value='A';$('trail').checked=true;$('envelope').checked=true;setMode('joint');resize();$('speed').value=60;$('speedVal').textContent='60°/s';status('Idle · blocks reset');};
 $('speed').oninput=()=>{$('speedVal').textContent=$('speed').value+'°/s';};
 
-// Hardware adapter: intentionally delegates to the original simulator's control functions.
-let nanoHold = false;
+// Hardware adapter: preserve existing FK/IK, gripper and automatic demo.
+function stopNanoMotion(){
+  stopDemo(); goal={shoulder:state.shoulder,elbow:state.elbow};
+  goalHeight=state.height; target=null;
+}
 setupNano({
-  getMode: () => mode,
-  getPose: () => {
-    const p = forward(goal.shoulder, goal.elbow, state.l1, state.l2);
-    return {...p, shoulder:goal.shoulder, elbow:goal.elbow, height:goalHeight};
-  },
-  setJoint: (shoulder, elbow) => {
-    if(nanoHold) return;
-    if(demo || sequence) stopDemo();
-    target = null;
-    goal.shoulder = shoulder; goal.elbow = elbow;
-    sign = elbow < 0 ? -1 : 1;
-    status('Nano · joint control');
+  getPose: () => ({...forward(goal.shoulder,goal.elbow,state.l1,state.l2),height:goalHeight}),
+  setControlMode: next => {
+    stopNanoMotion(); setMode('target');
+    status('Nano · '+next+' movement');
   },
   setTarget: (x,y) => {
-    if(nanoHold) return;
-    if(demo || sequence) stopDemo();
-    moveTo(x,y,false);
-    status(target?.valid ? 'Nano · Cartesian XY' : 'Nano · outside workspace', !target?.valid);
+    if(demo || sequence) stopNanoMotion();
+    setMode('target');
+    // Require clearance before carrying a block horizontally.
+    if(heldId && state.height < 30){status('Nano · lift block to at least 30 mm before moving XY',true);return;}
+    if(!inverse(x,y,state.l1,state.l2,sign)){status('Nano · workspace limit',true);return;}
+    moveTo(x,y,false); status('Nano · Cartesian XY');
   },
   setHeight: height => {
-    if(nanoHold) return;
-    if(demo || sequence) stopDemo();
-    goalHeight = height;
-    status('Nano · vertical Z motion');
+    if(demo || sequence) stopNanoMotion();
+    goalHeight=height; status('Nano · vertical Z motion');
   },
-  toggleMode: () => {
-    if(nanoHold) return;
-    $(mode === 'joint' ? 'targetMode' : 'jointMode').click();
-    status('Nano · ' + (mode === 'joint' ? 'Joint mode' : 'Cartesian mode'));
+  pickObject: () => {
+    stopNanoMotion();
+    if(heldId){status('Nano · already holding block '+heldId);return;}
+    const id=closeGripper();
+    status(id?'Nano · holding block '+id:'Nano · grasp missed: align XY and lower to 12 mm',!id);
   },
-  toggleHold: isHeld => {
-    nanoHold = isHeld;
-    if(isHeld){
-      stopDemo(); goal = {shoulder:state.shoulder, elbow:state.elbow};
-      goalHeight = state.height; target = null;
-      status('Nano · hold position');
-    } else status('Nano · resumed');
-  }
+  releaseObject: () => {
+    stopNanoMotion();
+    if(heldId && state.height > 18){status('Nano · lower block to 12 mm before release',true);return;}
+    const id=heldId; openGripper();
+    if(!id){status('Nano · gripper open');return;}
+    const p=tool(),r=(state.l1+state.l2+Math.abs(state.l1-state.l2))/2;
+    const onPad=Math.abs(p.x-r*.75)<=28 && Math.abs(p.y+r*.66)<=28;
+    status(onPad?'Nano · block '+id+' placed on pad':'Nano · block '+id+' released outside pad',!onPad);
+  },
+  stopMotion: stopNanoMotion
 });
 
 new ResizeObserver(resize).observe(canvas);resize();requestAnimationFrame(animate);
